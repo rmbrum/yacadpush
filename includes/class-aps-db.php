@@ -23,15 +23,126 @@ class ACADPUSH_DB {
     /** @var bool|null Whether the 2.6.0 schema is present (publications.url, files). */
     private $has_v26 = null;
 
+    /** @var string Prefix of the plugin's table names (see credentials()). */
+    private $prefix = '';
+
+    /** Base names of the plugin's tables; every query, the importer and prune touch only these. */
+    const TABLES = [ 'publications', 'authors', 'keywords', 'related_identifiers', 'communities', 'files' ];
+
+    /** Quoted name of one of the plugin's tables, with the configured prefix. */
+    public function table( string $base ): string {
+        if ( ! in_array( $base, self::TABLES, true ) ) {
+            throw new InvalidArgumentException( 'Not a YACADPUSH table: ' . $base );
+        }
+        return '`' . $this->prefix . $base . '`';
+    }
+
+    /** The configured table prefix ('' for unprefixed tables in a database of their own). */
+    public function prefix(): string {
+        return $this->prefix;
+    }
+
+    /** The open mysqli connection (null before connect()). Used by the importer. */
+    public function connection() {
+        return $this->conn;
+    }
+
+    /** Whether one of the plugin's tables exists. */
+    public function table_exists( string $base ): bool {
+        $this->table( $base ); // validates the name
+        $like = addcslashes( $this->prefix . $base, '\\%_' );
+        $res  = $this->conn->query( "SHOW TABLES LIKE '" . $this->conn->real_escape_string( $like ) . "'" );
+        return $res && $res->num_rows > 0;
+    }
+
+    /**
+     * State of the schema: which tables are missing and whether the 2.6.0 additions are there.
+     *
+     * @return array{tables_missing:string[],v26:bool,ok:bool}
+     */
+    public function schema_status(): array {
+        $missing = [];
+        foreach ( self::TABLES as $t ) {
+            if ( ! $this->table_exists( $t ) ) {
+                $missing[] = $this->prefix . $t;
+            }
+        }
+        $v26 = ! in_array( $this->prefix . 'publications', $missing, true ) && $this->has_v26_schema();
+        return [ 'tables_missing' => $missing, 'v26' => $v26, 'ok' => ! $missing && $v26 ];
+    }
+
+    /**
+     * Create the plugin's tables from schema.sql, with the configured prefix on the table
+     * and constraint names. Existing tables are left alone (CREATE TABLE IF NOT EXISTS).
+     *
+     * @return true|WP_Error
+     */
+    public function install_schema() {
+        if ( ! $this->conn ) {
+            return new WP_Error( 'db_not_connected', 'Database connection not established.' );
+        }
+        $file = dirname( __DIR__ ) . '/schema.sql';
+        $sql  = is_readable( $file ) ? file_get_contents( $file ) : false;
+        if ( $sql === false ) {
+            return new WP_Error( 'schema_missing', 'schema.sql not found in the plugin folder.' );
+        }
+        $sql    = preg_replace( '/^\s*--.*$/m', '', $sql );
+        $prefix = $this->prefix;
+        $names  = implode( '|', self::TABLES );
+        $this->conn->query( 'SET FOREIGN_KEY_CHECKS = 0' );
+        foreach ( array_filter( array_map( 'trim', explode( ';', $sql ) ) ) as $stmt ) {
+            if ( stripos( $stmt, 'CREATE TABLE' ) !== 0 ) {
+                continue;
+            }
+            $stmt = preg_replace_callback(
+                '/\b(CREATE TABLE IF NOT EXISTS|REFERENCES)\s+(' . $names . ')\b/',
+                function ( $m ) use ( $prefix ) {
+                    return $m[1] . ' `' . $prefix . $m[2] . '`';
+                },
+                $stmt
+            );
+            $stmt = preg_replace( '/\bCONSTRAINT\s+(\w+)/', 'CONSTRAINT `' . $prefix . '$1`', $stmt );
+            if ( ! $this->conn->query( $stmt ) ) {
+                $error = $this->conn->error;
+                $this->conn->query( 'SET FOREIGN_KEY_CHECKS = 1' );
+                return new WP_Error( 'schema_failed', 'Creating the tables failed: ' . $error );
+            }
+        }
+        $this->conn->query( 'SET FOREIGN_KEY_CHECKS = 1' );
+        $this->has_v26 = null;
+        return true;
+    }
+
+    /** Keep only the characters allowed in a table prefix. */
+    public static function sanitize_prefix( $prefix ): string {
+        return substr( preg_replace( '/[^A-Za-z0-9_]/', '', (string) $prefix ), 0, 32 );
+    }
+
+    /**
+     * Why a table prefix is not safe inside the WordPress database, or '' when it is: it must
+     * not be empty, nor the prefix of a site of the network (wp_, wp_2_...), so the plugin's
+     * tables never share a name with WordPress core tables.
+     */
+    public static function wp_prefix_problem( string $prefix ): string {
+        global $wpdb;
+        $base = isset( $wpdb->base_prefix ) ? (string) $wpdb->base_prefix : 'wp_';
+        if ( $prefix === '' ) {
+            return 'Inside the WordPress database the plugin tables need a prefix.';
+        }
+        if ( strcasecmp( $prefix, $base ) === 0 || preg_match( '/^' . preg_quote( $base, '/' ) . '\d+_$/i', $prefix ) ) {
+            return 'The table prefix "' . $prefix . '" is the prefix of a WordPress site; use one of its own, such as "' . $base . 'yacadpush_".';
+        }
+        return '';
+    }
+
     /**
      * Whether the database has the 2.6.0 additions (publications.url and the files
      * table, see migrations/2.6.0.sql). Without them the plugin keeps working as before.
      */
     private function has_v26_schema(): bool {
         if ( $this->has_v26 === null ) {
-            $url   = $this->conn->query( "SHOW COLUMNS FROM publications LIKE 'url'" );
-            $files = $this->conn->query( "SHOW TABLES LIKE 'files'" );
-            $this->has_v26 = $url && $url->num_rows > 0 && $files && $files->num_rows > 0;
+            $url   = $this->conn->query( "SHOW COLUMNS FROM {$this->table( 'publications' )} LIKE 'url'" );
+            $this->has_v26 = $url && $url->num_rows > 0 && $this->table_exists( 'files' );
         }
         return $this->has_v26;
     }
@@ -55,7 +166,7 @@ class ACADPUSH_DB {
         if ( ! $this->conn ) {
             return '';
         }
-        $res = $this->conn->query( 'SELECT COUNT(*), MAX(updated_at) FROM publications' );
+        $res = $this->conn->query( 'SELECT COUNT(*), MAX(updated_at) FROM ' . $this->table( 'publications' ) );
         if ( ! $res ) {
             return '';
         }
@@ -65,11 +176,13 @@ class ACADPUSH_DB {
 
     /** Credential field => wp-config.php constant that overrides it. */
     const CREDENTIAL_CONSTANTS = [
-        'host'     => 'YACADPUSH_DB_HOST',
-        'port'     => 'YACADPUSH_DB_PORT',
-        'name'     => 'YACADPUSH_DB_NAME',
-        'user'     => 'YACADPUSH_DB_USER',
-        'password' => 'YACADPUSH_DB_PASSWORD',
+        'host'         => 'YACADPUSH_DB_HOST',
+        'port'         => 'YACADPUSH_DB_PORT',
+        'name'         => 'YACADPUSH_DB_NAME',
+        'user'         => 'YACADPUSH_DB_USER',
+        'password'     => 'YACADPUSH_DB_PASSWORD',
+        'use_wp'       => 'YACADPUSH_DB_USE_WP',
+        'table_prefix' => 'YACADPUSH_DB_TABLE_PREFIX',
     ];
 
     /**
@@ -79,19 +192,26 @@ class ACADPUSH_DB {
      *   3. the `yacadpush_db_credentials` filter, e.g. from a mu-plugin that returns
      *      per-site values on a multisite network, where wp-config.php is shared.
      *
-     * The filter receives and returns [host, port, name, user, password] and also gets
-     * the plugin options as a second argument.
+     * The filter receives and returns [host, port, name, user, password, use_wp, table_prefix]
+     * and also gets the plugin options as a second argument.
      *
-     * @return array{host:string,port:int,name:string,user:string,password:string,overridden:string[]}
+     * `use_wp` true: the tables live in the WordPress database and the plugin connects with
+     * WordPress's own DB_HOST, DB_NAME, DB_USER and DB_PASSWORD (host, port, name, user and
+     * password are then ignored). `table_prefix` is put before every table name; inside the
+     * WordPress database it defaults to the network's base prefix + "yacadpush_" (wp_yacadpush_).
+     *
+     * @return array{host:string,port:int,name:string,user:string,password:string,use_wp:bool,table_prefix:string,overridden:string[]}
      *         `overridden` lists the fields not taken from the settings form.
      */
     public static function credentials( array $options ): array {
         $form = [
-            'host'     => isset( $options['db_host'] )     ? trim( (string) $options['db_host'] ) : 'localhost',
-            'port'     => isset( $options['db_port'] )     ? (int) $options['db_port']             : 3306,
-            'name'     => isset( $options['db_name'] )     ? trim( (string) $options['db_name'] ) : '',
-            'user'     => isset( $options['db_user'] )     ? trim( (string) $options['db_user'] ) : '',
-            'password' => isset( $options['db_password'] ) ? (string) $options['db_password']    : '',
+            'host'         => isset( $options['db_host'] )     ? trim( (string) $options['db_host'] ) : 'localhost',
+            'port'         => isset( $options['db_port'] )     ? (int) $options['db_port']             : 3306,
+            'name'         => isset( $options['db_name'] )     ? trim( (string) $options['db_name'] ) : '',
+            'user'         => isset( $options['db_user'] )     ? trim( (string) $options['db_user'] ) : '',
+            'password'     => isset( $options['db_password'] ) ? (string) $options['db_password']    : '',
+            'use_wp'       => ! empty( $options['db_use_wp'] ),
+            'table_prefix' => isset( $options['db_table_prefix'] ) ? (string) $options['db_table_prefix'] : '',
         ];
 
         $creds = $form;
@@ -114,6 +234,8 @@ class ACADPUSH_DB {
                 'name'     => trim( (string) $c['name'] ),
                 'user'     => trim( (string) $c['user'] ),
                 'password' => (string) $c['password'],
+                'use_wp'   => is_bool( $c['use_wp'] ) ? $c['use_wp'] : filter_var( $c['use_wp'], FILTER_VALIDATE_BOOLEAN ),
+                'table_prefix' => self::sanitize_prefix( $c['table_prefix'] ),
             ];
         };
         $form  = $normalize( $form );
@@ -124,6 +246,10 @@ class ACADPUSH_DB {
             if ( defined( self::CREDENTIAL_CONSTANTS[ $field ] ) || $creds[ $field ] !== $form[ $field ] ) {
                 $overridden[] = $field;
             }
+        }
+        if ( $creds['use_wp'] && $creds['table_prefix'] === '' ) {
+            global $wpdb;
+            $creds['table_prefix'] = ( isset( $wpdb->base_prefix ) ? $wpdb->base_prefix : 'wp_' ) . 'yacadpush_';
         }
         $creds['overridden'] = $overridden;
         return $creds;
@@ -136,7 +262,11 @@ class ACADPUSH_DB {
      * @return bool True se conectou, false caso contrário.
      */
     public function connect( array $options ): bool {
-        $creds    = self::credentials( $options );
+        $creds        = self::credentials( $options );
+        $this->prefix = $creds['table_prefix'];
+        if ( $creds['use_wp'] ) {
+            return $this->connect_wordpress_db();
+        }
         $host     = $creds['host'];
         $port     = $creds['port'];
         $dbname   = $creds['name'];
@@ -156,6 +286,60 @@ class ACADPUSH_DB {
             return false;
         }
 
+        $this->conn->set_charset( 'utf8mb4' );
+        return true;
+    }
+
+    /**
+     * Connect to the WordPress database with the DB_* constants of wp-config.php. A
+     * connection of its own (not $wpdb's), so the importer's transactions and error mode
+     * never touch WordPress's queries.
+     */
+    private function connect_wordpress_db(): bool {
+        global $wpdb;
+        $problem = self::wp_prefix_problem( $this->prefix );
+        if ( $problem !== '' ) {
+            $this->connect_error = $problem;
+            return false;
+        }
+        if ( ! defined( 'DB_NAME' ) || ! defined( 'DB_USER' ) || ! defined( 'DB_HOST' ) ) {
+            $this->connect_error = 'DB_NAME, DB_USER or DB_HOST is not defined.';
+            return false;
+        }
+        $host = DB_HOST;
+        $port = null;
+        $socket = null;
+        if ( isset( $wpdb ) && method_exists( $wpdb, 'parse_db_host' ) ) {
+            $parsed = $wpdb->parse_db_host( DB_HOST );
+            if ( $parsed ) {
+                list( $host, $port, $socket, $is_ipv6 ) = $parsed;
+                if ( $is_ipv6 && extension_loaded( 'mysqlnd' ) ) {
+                    $host = "[$host]";
+                }
+            }
+        }
+        $conn = mysqli_init();
+        try {
+            $ok = @$conn->real_connect(
+                $host,
+                DB_USER,
+                defined( 'DB_PASSWORD' ) ? DB_PASSWORD : '',
+                DB_NAME,
+                $port ? (int) $port : null,
+                $socket ? $socket : null,
+                defined( 'MYSQL_CLIENT_FLAGS' ) ? MYSQL_CLIENT_FLAGS : 0
+            );
+        } catch ( mysqli_sql_exception $e ) {
+            $ok = false;
+            $this->connect_error = $e->getMessage();
+        }
+        if ( ! $ok ) {
+            if ( $this->connect_error === null ) {
+                $this->connect_error = $conn->connect_error ? $conn->connect_error : 'Connection to the WordPress database failed.';
+            }
+            return false;
+        }
+        $this->conn = $conn;
         $this->conn->set_charset( 'utf8mb4' );
         return true;
     }
@@ -264,7 +448,7 @@ class ACADPUSH_DB {
         );
 
         $sql  = "SELECT LEFT(p.publication_date, 4) AS y, p.upload_type AS t, COUNT(*) AS n
-                 FROM publications p
+                 FROM {$this->table( 'publications' )} p
                  WHERE {$where_sql}
                  GROUP BY y, t";
         $stmt = $this->conn->prepare( $sql );
@@ -304,7 +488,7 @@ class ACADPUSH_DB {
             // Busca por keyword nas tabelas keywords e no título
             $where_clauses[] = '(
                 EXISTS (
-                    SELECT 1 FROM keywords k
+                    SELECT 1 FROM ' . $this->table( 'keywords' ) . ' k
                     WHERE k.publication_id = p.id
                       AND k.keyword LIKE ?
                 )
@@ -373,7 +557,7 @@ class ACADPUSH_DB {
         );
 
         $sql  = "SELECT LEFT(p.publication_date, 4) AS y, COUNT(*) AS n
-                 FROM publications p
+                 FROM {$this->table( 'publications' )} p
                  WHERE {$where_sql} AND p.publication_date REGEXP '^[0-9]{4}'
                  GROUP BY y ORDER BY y DESC";
         $stmt = $this->conn->prepare( $sql );
@@ -404,7 +588,7 @@ class ACADPUSH_DB {
             : 'p.publication_date DESC, p.id DESC';
 
         // --- Contagem total ---
-        $count_sql  = "SELECT COUNT(*) FROM publications p WHERE {$where_sql}";
+        $count_sql  = "SELECT COUNT(*) FROM {$this->table( 'publications' )} p WHERE {$where_sql}";
         $count_stmt = $this->conn->prepare( $count_sql );
         if ( ! empty( $params ) ) {
             $count_stmt->bind_param( $types, ...$params );
@@ -436,7 +620,7 @@ class ACADPUSH_DB {
                 p.ieee_html_url,
                 p.ieee_pdf_url,
                 p.zenodo_deposit_url
-            FROM publications p
+            FROM {$this->table( 'publications' )} p
             WHERE {$where_sql}
             ORDER BY {$order_sql}
             LIMIT ? OFFSET ?
@@ -545,7 +729,7 @@ class ACADPUSH_DB {
     // -------------------------------------------------------------------------
 
     private function fetch_authors( int $pub_id ): array {
-        $sql  = 'SELECT full_name, affiliation, orcid FROM authors WHERE publication_id = ? ORDER BY position ASC';
+        $sql  = 'SELECT full_name, affiliation, orcid FROM ' . $this->table( 'authors' ) . ' WHERE publication_id = ? ORDER BY position ASC';
         $stmt = $this->conn->prepare( $sql );
         $stmt->bind_param( 'i', $pub_id );
         $stmt->execute();
@@ -564,7 +748,7 @@ class ACADPUSH_DB {
     }
 
     private function fetch_keywords( int $pub_id ): array {
-        $sql  = 'SELECT keyword FROM keywords WHERE publication_id = ? ORDER BY id ASC';
+        $sql  = 'SELECT keyword FROM ' . $this->table( 'keywords' ) . ' WHERE publication_id = ? ORDER BY id ASC';
         $stmt = $this->conn->prepare( $sql );
         $stmt->bind_param( 'i', $pub_id );
         $stmt->execute();
@@ -579,7 +763,7 @@ class ACADPUSH_DB {
     }
 
     private function fetch_files( int $pub_id ): array {
-        $sql  = 'SELECT label, name, url, size_bytes FROM files WHERE publication_id = ? ORDER BY position ASC, id ASC';
+        $sql  = 'SELECT label, name, url, size_bytes FROM ' . $this->table( 'files' ) . ' WHERE publication_id = ? ORDER BY position ASC, id ASC';
         $stmt = $this->conn->prepare( $sql );
         $stmt->bind_param( 'i', $pub_id );
         $stmt->execute();
@@ -599,7 +783,7 @@ class ACADPUSH_DB {
     }
 
     private function fetch_related_identifiers( int $pub_id ): array {
-        $sql  = 'SELECT identifier, relation, resource_type FROM related_identifiers WHERE publication_id = ?';
+        $sql  = 'SELECT identifier, relation, resource_type FROM ' . $this->table( 'related_identifiers' ) . ' WHERE publication_id = ?';
         $stmt = $this->conn->prepare( $sql );
         $stmt->bind_param( 'i', $pub_id );
         $stmt->execute();
@@ -652,15 +836,21 @@ class ACADPUSH_DB {
     public static function test_connection( array $options ): array {
         $db = new self();
         if ( $db->connect( $options ) ) {
-            // Verifica se a tabela publications existe
-            $res = $db->conn->query( "SHOW TABLES LIKE 'publications'" );
-            $has_table = $res && $res->num_rows > 0;
-            $db->close();
-            if ( $has_table ) {
-                return [ 'success' => true, 'message' => 'Connection successful. Table "publications" found.' ];
-            } else {
-                return [ 'success' => true, 'message' => 'Connected, but table "publications" not found. Run schema.sql first.' ];
+            $schema = $db->schema_status();
+            $count  = null;
+            if ( ! in_array( $db->prefix() . 'publications', $schema['tables_missing'], true ) ) {
+                $res   = $db->conn->query( 'SELECT COUNT(*) FROM ' . $db->table( 'publications' ) );
+                $count = $res ? (int) $res->fetch_row()[0] : null;
             }
+            $db->close();
+            if ( $schema['ok'] ) {
+                $message = sprintf( 'Connection successful. %d publications.', (int) $count );
+            } elseif ( $schema['tables_missing'] ) {
+                $message = 'Connected, but these tables are missing: ' . implode( ', ', $schema['tables_missing'] ) . '.';
+            } else {
+                $message = 'Connected, but the tables predate 2.6.0: run migrations/2.6.0.sql once.';
+            }
+            return [ 'success' => true, 'schema' => $schema, 'count' => $count, 'message' => $message ];
         }
         return [ 'success' => false, 'message' => 'Connection failed: ' . $db->connect_error ];
     }

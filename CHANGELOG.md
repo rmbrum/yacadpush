@@ -1,3 +1,24 @@
+## [2.7.0] - 2026-12-02
+
+### Added
+- Import API: `POST /wp-json/yacadpush/v1/import` takes the intermediate JSON and does what
+  `json_to_db.py --update` does (with `prune=true`, `--update --prune`), with `dry_run`, the same
+  `prune_max` safety stop (10% by default) and `force`. `POST /prune` takes only the identifiers, for
+  an import sent in parts; `GET /status` reports the schema, the number of publications and PHP's body
+  size limit. The answer is JSON with `exit_code`, counts and per-entry errors; the HTTP status follows
+  `exit_code` (200, 422, 409). Entries whose stored data is already identical are left untouched.
+- The import routes need the `yacadpush_import` capability (filter `yacadpush_import_capability`), which
+  no role has; the Local Database tab grants or revokes it for one user, meant for a robot user with an
+  application password.
+- Tables inside the WordPress database: "Keep the tables in the WordPress database"
+  (`YACADPUSH_DB_USE_WP`) connects with WordPress's own `DB_*` credentials, and a table prefix
+  (`YACADPUSH_DB_TABLE_PREFIX`, default `wp_yacadpush_` there) goes before every table name. A site's own
+  prefix is refused. The Local Database tab shows the state of the tables and creates the missing ones
+  from `schema.sql`, with the prefix.
+
+### Fixed
+- Saving the API Settings tab no longer clears the database name and user of the Local Database tab.
+
 ## [2.6.0] - 2026-11-16
 
 ### Added

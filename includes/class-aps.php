@@ -56,7 +56,7 @@ class ACADPUSH {
 		if ( defined( 'YACADPUSH_VERSION' ) ) {
 			$this->version = YACADPUSH_VERSION;
 		} else {
-			$this->version = '2.6.0';
+			$this->version = '2.7.0';
 		}
 		$this->plugin_name = 'yacadpush';
 		$this->load_dependencies();
@@ -75,6 +75,8 @@ class ACADPUSH {
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-aps-loader.php';
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-aps-i18n.php';
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-aps-db.php';
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-aps-importer.php';
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-aps-rest.php';
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'admin/class-aps-admin.php';
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'public/class-aps-citation.php';
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'public/class-aps-public.php';
@@ -106,6 +108,9 @@ class ACADPUSH {
 		$this->loader->add_action( 'admin_init', $plugin_admin, 'options_update');
 		// Add menu item
 		$this->loader->add_action( 'admin_menu', $plugin_admin, 'add_plugin_admin_menu' );
+		// Local Database tab: create the tables, grant or revoke the import permission
+		$this->loader->add_action( 'admin_post_yacadpush_create_tables', $plugin_admin, 'handle_create_tables' );
+		$this->loader->add_action( 'admin_post_yacadpush_import_access', $plugin_admin, 'handle_import_access' );
 		// Add Settings link to the plugin
 		$plugin_basename = plugin_basename( plugin_dir_path( __DIR__ ) . $this->plugin_name . '.php' );
 		$this->loader->add_filter( 'plugin_action_links_' . $plugin_basename, $plugin_admin, 'add_action_links' );
@@ -123,6 +128,10 @@ class ACADPUSH {
 		$this->loader->add_action( 'wp_enqueue_scripts', $plugin_public, 'enqueue_scripts' );
 
 		$this->loader->add_filter( 'query_vars', $plugin_public, 'zp_query_vars' );
+
+		// REST routes to load the database from outside (see includes/class-aps-rest.php)
+		$plugin_rest = new ACADPUSH_REST( $this->get_plugin_name(), $this->get_version() );
+		$this->loader->add_action( 'rest_api_init', $plugin_rest, 'register_routes' );
 
 		// Register primary shortcode
 		$this->loader->add_shortcode( 'showcase-publications', $plugin_public, 'display_zenodo_data' );

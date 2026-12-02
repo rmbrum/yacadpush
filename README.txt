@@ -4,7 +4,7 @@ Tags: zenodo, publications, orcid, academic, research
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.6.0
+Stable tag: 2.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -207,9 +207,63 @@ For per-site values, use the `yacadpush_db_credentials` filter, for example from
         return $creds;
     }, 10, 2 );
 
-The filter receives the array `host`, `port`, `name`, `user`, `password` after the constants have been
-applied, and it runs last. The Local Database tab lists the fields that come from either source. The plugin
-only reads the database, so give it a MySQL user with `SELECT` privilege only.
+The filter receives the array `host`, `port`, `name`, `user`, `password`, `use_wp`, `table_prefix` after
+the constants have been applied, and it runs last. The Local Database tab lists the fields that come from
+either source. When the database is loaded by `json_to_db.py`, the plugin only reads it, so give it a MySQL
+user with `SELECT` privilege only.
+
+**Tables inside the WordPress database (database mode)**
+
+When the hosting offers a single MySQL database, the plugin's tables can live in the WordPress database.
+Tick "Keep the tables in the WordPress database" in the Local Database tab (or
+`define( 'YACADPUSH_DB_USE_WP', true );`): the plugin then connects with WordPress's own `DB_HOST`,
+`DB_NAME`, `DB_USER` and `DB_PASSWORD`, and puts a prefix before every table name, `wp_yacadpush_` by
+default (the network's base prefix followed by `yacadpush_`; set another one in the "Table prefix" field or
+with `YACADPUSH_DB_TABLE_PREFIX`). A site's own prefix (`wp_`, `wp_2_`...) is refused, so the plugin's
+tables never share a name with WordPress tables. The Status box of the tab shows whether the tables exist,
+and "Create tables" creates the missing ones from `schema.sql`, with the prefix. The prefix also works for
+a database of its own, where it is empty by default.
+
+**Import API (database mode)**
+
+When the database cannot be reached from the machine that builds the intermediate JSON (for instance, a
+MySQL server that only accepts local connections), that machine can send the JSON to WordPress instead:
+
+    GET  /wp-json/yacadpush/v1/status
+    POST /wp-json/yacadpush/v1/import?prune=true      body: the intermediate JSON
+    POST /wp-json/yacadpush/v1/prune                  body: {"entries": [{"doi": "..."}, {"url": "..."}]}
+
+`/import` does what `json_to_db.py --update` does, and with `prune=true` what `--update --prune` does,
+writing only to the plugin's tables. A new entry is inserted, an existing one (found by DOI, then by URL)
+is rewritten, and one whose stored data is already the same is left alone and counted as unchanged. Each
+entry is written in its own transaction, so a bad entry is reported and the others still load.
+
+Parameters, in the query string:
+
+- `dry_run=true`: report what would be inserted, updated and deleted, without writing.
+- `prune=true` (`/import` only): also delete the publications that share no DOI or URL with the body.
+- `prune_max=10`: safety stop, in percent of the publications; prune deletes nothing above it.
+- `force=true`: prune even above `prune_max`.
+
+The answer is JSON with `exit_code` (as in `json_to_db.py`: 0 ok, 1 some entries failed, 2 prune stopped
+by the safety limit), `counts` (`entries`, `insert`, `update`, `unchanged`, `error`, `delete`), the lists
+`inserted`, `updated` and `errors` (index, identifier and message of each failed entry), `prune` (candidates,
+total, percent, blocked, deleted and the items) and `data_version`. The HTTP status follows `exit_code`:
+200, 422 or 409 (the entries that went through were written in all three cases). A missing schema also
+gives 409, a malformed body 400, an unreachable database or another import running at the same time 503.
+
+Who may call it: a user with the `yacadpush_import` capability (filter `yacadpush_import_capability`), which
+no role has by default. Create a user only for this, grant it the capability in the Local Database tab
+("Import API", Allow import) and give the calling machine an application password of that user (Users >
+Profile > Application Passwords). The call authenticates with HTTP Basic over HTTPS:
+
+    curl -u 'robot:APPLICATION PASSWORD' -H 'Content-Type: application/json' \
+         --data-binary @publications.json \
+         'https://example.org/wp-json/yacadpush/v1/import?prune=true&dry_run=true'
+
+Size: the body must fit in PHP's `post_max_size`, which `/status` reports. `ieee_raw` and `crossref_raw` are
+not read, so leave them out to save space (1,437 publications are about 3 MB with them). For a larger
+set, send the entries in several `/import` calls without `prune`, then all the identifiers to `/prune`.
 
 **Available Type Values:**
 

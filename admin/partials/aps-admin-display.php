@@ -202,12 +202,53 @@ $acadpush_active_tab = in_array( $acadpush_raw_tab, $acadpush_allowed_tabs, true
 				<input type="hidden" name="<?php echo esc_attr( $this->plugin_name ); ?>[number_publications]" value="<?php echo esc_attr( $acadpush_number_publications ); ?>">
 				<input type="hidden" name="<?php echo esc_attr( $this->plugin_name ); ?>[filter_categories_raw]" value="<?php echo esc_attr( $acadpush_filter_categories_raw ); ?>">
 
+				<?php
+				$acadpush_creds = ACADPUSH_DB::credentials( is_array( $acadpush_options ) ? $acadpush_options : array() );
+				$acadpush_notice = get_transient( 'yacadpush_admin_notice_' . get_current_user_id() );
+				if ( is_array( $acadpush_notice ) ) :
+					delete_transient( 'yacadpush_admin_notice_' . get_current_user_id() );
+					?>
+					<div class="notice notice-<?php echo esc_attr( 'success' === $acadpush_notice['code'] ? 'success' : 'error' ); ?> inline"><p><?php echo esc_html( $acadpush_notice['message'] ); ?></p></div>
+				<?php endif; ?>
+
+				<div class="dyzc-section">
+					<h3>Where the tables are</h3>
+					<table class="form-table">
+						<tbody>
+							<tr>
+								<th scope="row">WordPress database</th>
+								<td>
+									<input type="hidden" name="<?php echo esc_attr( $this->plugin_name ); ?>[db_use_wp]" value="0">
+									<label>
+										<input type="checkbox"
+										       name="<?php echo esc_attr( $this->plugin_name ); ?>[db_use_wp]"
+										       value="1" <?php checked( ! empty( $acadpush_options['db_use_wp'] ) ); ?>>
+										Keep the tables in the WordPress database and connect with its own credentials (<code>DB_HOST</code>, <code>DB_NAME</code>, <code>DB_USER</code>, <code>DB_PASSWORD</code> of <code>wp-config.php</code>)
+									</label>
+									<span class="dyzc-help-text">For hosting that offers a single MySQL database. The credentials below are then ignored. Constant: <code>YACADPUSH_DB_USE_WP</code>.</span>
+								</td>
+							</tr>
+							<tr>
+								<th scope="row"><label for="<?php echo esc_attr( $this->plugin_name ); ?>-db-table-prefix">Table prefix</label></th>
+								<td>
+									<input type="text"
+									       name="<?php echo esc_attr( $this->plugin_name ); ?>[db_table_prefix]"
+									       id="<?php echo esc_attr( $this->plugin_name ); ?>-db-table-prefix"
+									       value="<?php echo esc_attr( isset( $acadpush_options['db_table_prefix'] ) ? $acadpush_options['db_table_prefix'] : '' ); ?>"
+									       placeholder="<?php echo esc_attr( $acadpush_creds['use_wp'] ? $acadpush_creds['table_prefix'] : '' ); ?>"
+									       pattern="[A-Za-z0-9_]*" maxlength="32">
+									<span class="dyzc-help-text">Put before every table name (<code>publications</code>, <code>authors</code>...). Empty: no prefix in a database of their own; <code><?php echo esc_html( ( isset( $GLOBALS['wpdb']->base_prefix ) ? $GLOBALS['wpdb']->base_prefix : 'wp_' ) . 'yacadpush_' ); ?></code> in the WordPress database, where a site's own prefix is refused. Constant: <code>YACADPUSH_DB_TABLE_PREFIX</code>.</span>
+								</td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+
 				<div class="dyzc-section">
 					<h3>MySQL Database Credentials</h3>
-					<p>Configure the connection to the MySQL database populated by <code>json_to_db.py</code>. Only used when <strong>Data Source</strong> is set to <em>Local Database</em>.</p>
-					<p class="description">The plugin only reads this database: give it a MySQL user with <code>SELECT</code> privilege only. To keep the credentials out of the WordPress database, define <code>YACADPUSH_DB_HOST</code>, <code>YACADPUSH_DB_PORT</code>, <code>YACADPUSH_DB_NAME</code>, <code>YACADPUSH_DB_USER</code> and <code>YACADPUSH_DB_PASSWORD</code> in <code>wp-config.php</code>, or return them from the <code>yacadpush_db_credentials</code> filter (for per-site values on a multisite network).</p>
+					<p>Configure the connection to the MySQL database populated by <code>json_to_db.py</code> or by the import API below. Only used when <strong>Data Source</strong> is set to <em>Local Database</em>.</p>
+					<p class="description">When the database is loaded by <code>json_to_db.py</code>, the plugin only reads it: give it a MySQL user with <code>SELECT</code> privilege only (the import API needs <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> on the plugin's tables). To keep the credentials out of the WordPress database, define <code>YACADPUSH_DB_HOST</code>, <code>YACADPUSH_DB_PORT</code>, <code>YACADPUSH_DB_NAME</code>, <code>YACADPUSH_DB_USER</code> and <code>YACADPUSH_DB_PASSWORD</code> in <code>wp-config.php</code>, or return them from the <code>yacadpush_db_credentials</code> filter (for per-site values on a multisite network).</p>
 					<?php
-					$acadpush_creds = ACADPUSH_DB::credentials( is_array( $acadpush_options ) ? $acadpush_options : array() );
 					if ( ! empty( $acadpush_creds['overridden'] ) ) :
 						?>
 						<div class="notice notice-info inline"><p>
@@ -281,6 +322,57 @@ $acadpush_active_tab = in_array( $acadpush_raw_tab, $acadpush_allowed_tabs, true
 
 				<?php submit_button( 'Save Database Settings', 'primary', 'submit', true ); ?>
 			</form>
+
+			<?php $acadpush_test = ACADPUSH_DB::test_connection( is_array( $acadpush_options ) ? $acadpush_options : array() ); ?>
+			<div class="dyzc-section">
+				<h3>Status</h3>
+				<p>
+					<?php echo $acadpush_test['success'] && ! empty( $acadpush_test['schema']['ok'] ) ? '&#9989;' : '&#9888;&#65039;'; ?>
+					<?php echo esc_html( $acadpush_test['message'] ); ?>
+					<?php if ( $acadpush_creds['table_prefix'] !== '' ) : ?>
+						Table prefix: <code><?php echo esc_html( $acadpush_creds['table_prefix'] ); ?></code>.
+					<?php endif; ?>
+				</p>
+				<?php if ( $acadpush_test['success'] && ! empty( $acadpush_test['schema']['tables_missing'] ) ) : ?>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+						<input type="hidden" name="action" value="yacadpush_create_tables">
+						<?php wp_nonce_field( 'yacadpush_create_tables' ); ?>
+						<?php submit_button( 'Create tables', 'secondary', 'submit', false ); ?>
+						<span class="dyzc-help-text">Creates the missing tables from <code>schema.sql</code>, with the prefix above. Existing tables are not touched.</span>
+					</form>
+				<?php endif; ?>
+			</div>
+
+			<?php
+			$acadpush_cap       = ACADPUSH_REST::capability();
+			$acadpush_importers = get_users( array( 'capability' => $acadpush_cap, 'fields' => array( 'user_login', 'display_name' ) ) );
+			?>
+			<div class="dyzc-section">
+				<h3>Import API</h3>
+				<p>Another machine can load the publications over HTTPS, without access to MySQL, with the same JSON that <code>json_to_db.py</code> reads:</p>
+				<p>
+					<code>GET <?php echo esc_html( rest_url( ACADPUSH_REST::NS . '/status' ) ); ?></code><br>
+					<code>POST <?php echo esc_html( rest_url( ACADPUSH_REST::NS . '/import' ) ); ?>?dry_run=true&amp;prune=true</code><br>
+					<code>POST <?php echo esc_html( rest_url( ACADPUSH_REST::NS . '/prune' ) ); ?></code>
+				</p>
+				<p class="description">The caller authenticates with an <a href="<?php echo esc_url( admin_url( 'profile.php#application-passwords-section' ) ); ?>">application password</a> of a user that has the <code><?php echo esc_html( $acadpush_cap ); ?></code> capability, which no role has by default. Prefer a user created only for this. The README describes the parameters and the answer.</p>
+				<p>
+					Users allowed to import:
+					<?php if ( $acadpush_importers ) : ?>
+						<?php echo esc_html( implode( ', ', wp_list_pluck( $acadpush_importers, 'user_login' ) ) ); ?>
+					<?php else : ?>
+						<em>none</em>
+					<?php endif; ?>
+				</p>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+					<input type="hidden" name="action" value="yacadpush_import_access">
+					<?php wp_nonce_field( 'yacadpush_import_access' ); ?>
+					<label for="yacadpush-import-user">User login</label>
+					<input type="text" id="yacadpush-import-user" name="yacadpush_user" autocomplete="off" style="width:200px;">
+					<button type="submit" class="button" name="yacadpush_grant" value="1">Allow import</button>
+					<button type="submit" class="button" name="yacadpush_grant" value="0">Revoke</button>
+				</form>
+			</div>
 
 		<?php elseif ( $acadpush_active_tab === 'design' ) : ?>
 			<!-- Design Tab -->

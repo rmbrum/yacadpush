@@ -193,13 +193,29 @@ class ACADPUSH_Admin {
 		$valid['number_publications']   = isset( $input['number_publications'] )   ? absint( $input['number_publications'] )               : 10;
 		$valid['filter_categories_raw'] = isset( $input['filter_categories_raw'] ) ? sanitize_text_field( $input['filter_categories_raw'] ) : '';
 
-		// Database Settings
-		$valid['db_host']     = isset( $input['db_host'] )     ? sanitize_text_field( $input['db_host'] )     : 'localhost';
-		$valid['db_port']     = isset( $input['db_port'] )     ? absint( $input['db_port'] )                  : 3306;
-		$valid['db_name']     = isset( $input['db_name'] )     ? sanitize_text_field( $input['db_name'] )     : '';
-		$valid['db_user']     = isset( $input['db_user'] )     ? sanitize_text_field( $input['db_user'] )     : '';
+		// Database Settings. Only the Local Database tab sends them; on the other tabs the
+		// stored values are kept.
+		$existing = get_option( $this->plugin_name, array() );
+		$existing = is_array( $existing ) ? $existing : array();
+		$keep     = function ( $key, $default ) use ( $existing ) {
+			return isset( $existing[ $key ] ) ? $existing[ $key ] : $default;
+		};
+		$valid['db_host']     = isset( $input['db_host'] )     ? sanitize_text_field( $input['db_host'] )     : $keep( 'db_host', 'localhost' );
+		$valid['db_port']     = isset( $input['db_port'] )     ? absint( $input['db_port'] )                  : $keep( 'db_port', 3306 );
+		$valid['db_name']     = isset( $input['db_name'] )     ? sanitize_text_field( $input['db_name'] )     : $keep( 'db_name', '' );
+		$valid['db_user']     = isset( $input['db_user'] )     ? sanitize_text_field( $input['db_user'] )     : $keep( 'db_user', '' );
+		$valid['db_use_wp']   = isset( $input['db_use_wp'] )   ? ! empty( $input['db_use_wp'] )               : (bool) $keep( 'db_use_wp', false );
+		$valid['db_table_prefix'] = isset( $input['db_table_prefix'] )
+			? ACADPUSH_DB::sanitize_prefix( $input['db_table_prefix'] )
+			: $keep( 'db_table_prefix', '' );
+		if ( $valid['db_use_wp'] && $valid['db_table_prefix'] !== '' ) {
+			$problem = ACADPUSH_DB::wp_prefix_problem( $valid['db_table_prefix'] );
+			if ( $problem !== '' ) {
+				add_settings_error( $this->plugin_name, 'db_table_prefix', $problem );
+				$valid['db_table_prefix'] = $keep( 'db_table_prefix', '' );
+			}
+		}
 		// Senha: preserva valor anterior se o campo vier vazio (não sobrescreve)
-		$existing             = get_option( $this->plugin_name, array() );
 		$valid['db_password'] = ( isset( $input['db_password'] ) && $input['db_password'] !== '' )
 			? $input['db_password']
 			: ( isset( $existing['db_password'] ) ? $existing['db_password'] : '' );
@@ -238,5 +254,65 @@ class ACADPUSH_Admin {
 			: ( isset( $existing['abnt_compound_surnames'] ) ? $existing['abnt_compound_surnames'] : '' );
 
 		return $valid;
+	}
+
+	/** Back to the Local Database tab with a notice. */
+	private function back_to_database_tab( $code, $message ) {
+		set_transient( 'yacadpush_admin_notice_' . get_current_user_id(), array( 'code' => $code, 'message' => $message ), 60 );
+		wp_safe_redirect( admin_url( 'options-general.php?page=' . $this->plugin_name . '&tab=database' ) );
+		exit;
+	}
+
+	/**
+	 * Create the plugin's tables (schema.sql, with the configured prefix) in the configured
+	 * database. Local Database tab, "Create tables".
+	 */
+	public function handle_create_tables() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Sorry, you are not allowed to do that.', 'yacadpush' ), 403 );
+		}
+		check_admin_referer( 'yacadpush_create_tables' );
+		$options = get_option( $this->plugin_name );
+		$db      = new ACADPUSH_DB();
+		if ( ! $db->connect( is_array( $options ) ? $options : array() ) ) {
+			$this->back_to_database_tab( 'error', 'Connection failed: ' . $db->connect_error );
+		}
+		$result = $db->install_schema();
+		$schema = $db->schema_status();
+		$db->close();
+		if ( is_wp_error( $result ) ) {
+			$this->back_to_database_tab( 'error', $result->get_error_message() );
+		}
+		if ( ! $schema['ok'] ) {
+			$this->back_to_database_tab( 'error', 'Some tables are still missing or outdated: ' . implode( ', ', $schema['tables_missing'] ) );
+		}
+		$this->back_to_database_tab( 'success', 'Tables created with the prefix "' . $db->prefix() . '".' );
+	}
+
+	/**
+	 * Grant or revoke the import capability (ACADPUSH_REST::capability()) for one user of
+	 * this site. Local Database tab, "Import API".
+	 */
+	public function handle_import_access() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Sorry, you are not allowed to do that.', 'yacadpush' ), 403 );
+		}
+		check_admin_referer( 'yacadpush_import_access' );
+		$cap   = ACADPUSH_REST::capability();
+		$login = isset( $_POST['yacadpush_user'] ) ? sanitize_user( wp_unslash( $_POST['yacadpush_user'] ) ) : '';
+		$grant = isset( $_POST['yacadpush_grant'] ) && '1' === $_POST['yacadpush_grant'];
+		$user  = $login !== '' ? get_user_by( 'login', $login ) : false;
+		if ( ! $user ) {
+			$this->back_to_database_tab( 'error', 'No user with the login "' . $login . '".' );
+		}
+		if ( is_multisite() && ! is_user_member_of_blog( $user->ID ) ) {
+			$this->back_to_database_tab( 'error', 'The user "' . $login . '" is not a member of this site. Add the user to the site first.' );
+		}
+		if ( $grant ) {
+			$user->add_cap( $cap );
+			$this->back_to_database_tab( 'success', 'The user "' . $login . '" can now import publications.' );
+		}
+		$user->remove_cap( $cap );
+		$this->back_to_database_tab( 'success', 'The user "' . $login . '" can no longer import publications.' );
 	}
 }
